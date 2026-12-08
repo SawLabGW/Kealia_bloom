@@ -1,5 +1,6 @@
-###### metagenome assembly ######
+# metagenome assembly
 
+```bash
 #!/bin/bash
 #SBATCH -o asm.%j.out
 #SBATCH -e asm.%j.err
@@ -18,8 +19,9 @@ spades.py \
     --pe1-2 Illumina_DNA_reads/combined_R2.trimmed.fastq.gz \
     -k 21,33,55,77,111,121 \
     -o meta_spades
+```    
 
-###### binning ######
+# binning
 
 #!/bin/sh
 #SBATCH -o binning.%j.out
@@ -32,12 +34,12 @@ spades.py \
 
 module load samtools/1.15.1
 
-## extract contigs
+### extract contigs
 cd meta_spades
 seqtk comp contigs.fasta | awk '{if($2 >= 1000) print $1}' > contigs_gt1kb.list
 seqtk subseq contigs.fasta contigs_gt1kb.list > contigs_gt1kb.fasta
 
-## run mapping and sorting bam files
+### run mapping and sorting bam files
 mkdir binning
 cd binning
 for i in `cat samples.list`;do
@@ -52,18 +54,18 @@ for i in `cat samples.list`;do
     rm ${i}.bam
 done
 
-## summarize bam files
+### summarize bam files
 jgi_summarize_bam_contig_depths \
     --outputDepth depth_min1500.txt \
     --pairedContigs paired_min1500.txt \
     --minContigLength 1500 \
     --minContigDepth 2 *.sorted.bam
 
-## run metabat
+### run metabat
 metabat2 -i ../contigs_gt1kb.fasta -a depth_min1500.txt -o bins/bin -t 24
 
 
-###### CheckM ######
+# CheckM
 
 #!/bin/bash
 #SBATCH -o cm.%j.out
@@ -78,7 +80,7 @@ metabat2 -i ../contigs_gt1kb.fasta -a depth_min1500.txt -o bins/bin -t 24
 checkm lineage_wf -f CheckM.txt -t 36 -x fa MAGs checkm_out --pplacer_threads 1 --tab_table
 
 
-###### GTDB-Tk ######
+# GTDB-Tk
 
 #!/bin/bash
 #SBATCH -o gt.%j.out
