@@ -23,6 +23,7 @@ spades.py \
 
 # binning
 
+```bash
 #!/bin/sh
 #SBATCH -o binning.%j.out
 #SBATCH -e binning.%j.err
@@ -63,10 +64,11 @@ jgi_summarize_bam_contig_depths \
 
 ### run metabat
 metabat2 -i ../contigs_gt1kb.fasta -a depth_min1500.txt -o bins/bin -t 24
-
+```
 
 # CheckM
 
+```bash
 #!/bin/bash
 #SBATCH -o cm.%j.out
 #SBATCH -e cm.%j.err
@@ -78,10 +80,11 @@ metabat2 -i ../contigs_gt1kb.fasta -a depth_min1500.txt -o bins/bin -t 24
 #SBATCH -J checkm
 
 checkm lineage_wf -f CheckM.txt -t 36 -x fa MAGs checkm_out --pplacer_threads 1 --tab_table
-
+```
 
 # GTDB-Tk
 
+```bash
 #!/bin/bash
 #SBATCH -o gt.%j.out
 #SBATCH -e gt.%j.err
@@ -93,4 +96,4 @@ checkm lineage_wf -f CheckM.txt -t 36 -x fa MAGs checkm_out --pplacer_threads 1 
 #SBATCH -J gtdbtk
 
 gtdbtk classify_wf  --genome_dir MAGs --out_dir gtdbtk_out --cpus 32 --pplacer_cpus 1 -x fa
-
+```
