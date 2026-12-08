@@ -1,0 +1,972 @@
+---
+title: "Kealia_Scripts"
+output: html_document
+date: "2026-11-18"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r MAG assembly, quality control, and taxonomic assignment}
+#Code for trimming of raw reads, metaSPAdes, checkm2, barrnap, GTDB, etc.
+```
+
+```{r Amplicon workflow and figures}
+################### DADA2 Rscript ###################
+#File name: 'Kealia_dada2_script.R'
+#Pwd:/scratch/sawgrp/lausanne/kealia/All_kealia_amplicon_timepoints
+
+library(dada2)
+library(phyloseq)
+library(Biostrings)
+library(ggplot2)
+library(wesanderson)
+library(ShortRead)
+library(RColorBrewer)
+
+setwd("/scratch/sawgrp/lausanne/kealia/All_kealia_amplicon_timepoints")
+path <- "/scratch/sawgrp/lausanne/kealia/All_kealia_amplicon_timepoints"
+
+# Forward and reverse fastq filenames have format: SAMPLENAME_R1_001.fastq and SAMPLENAME_R2_001.fastq
+fnFs <- sort(list.files(path, pattern=".*_R1_001.fastq.gz", full.names = TRUE))
+fnRs <- sort(list.files(path, pattern=".*_R2_001.fastq.gz", full.names = TRUE))
+
+# Extract sample names, assuming filenames have format: SAMPLENAME_XXX.fastq
+sample.names <- sapply(strsplit(basename(fnFs), "_"), `[`, 1)
+
+plotQualityProfile(fnFs)
+plotQualityProfile(fnRs)
+
+# Place filtered files in filtered/ subdirectory
+filtFs <- file.path(path, "filtered", paste0(sample.names, "_F_filt.fastq.gz"))
+filtRs <- file.path(path, "filtered", paste0(sample.names, "_R_filt.fastq.gz"))
+
+names(filtFs) <- sample.names
+names(filtRs) <- sample.names
+
+out <- filterAndTrim(fnFs, filtFs, fnRs, filtRs, truncLen=c(280,200),
+                     maxN=0, maxEE=c(2,2), truncQ=2, rm.phix=TRUE,
+                     compress=TRUE, multithread=TRUE) # On Windows set multithread=FALSE
+
+head(out)
+
+errF <- learnErrors(filtFs, multithread=TRUE)
+
+errR <- learnErrors(filtRs, multithread=TRUE)
+
+plotErrors(errF, nominalQ=TRUE)
+
+saveRDS(errF, "errF.rds")
+saveRDS(errR, "errR.rds")
+
+dadaFs <- dada(filtFs, err=errF, multithread=TRUE)
+dadaRs <- dada(filtRs, err=errR, multithread=TRUE)
+
+dadaFs[[1]]
+
+saveRDS(dadaFs, "dadaFs.rds")
+saveRDS(dadaRs, "dadaRs.rds")
+
+mergers <- mergePairs(dadaFs, filtFs, dadaRs, filtRs, verbose=TRUE)
+saveRDS(mergers, "mergers.rds")
+
+seqtab <- makeSequenceTable(mergers)
+dim(seqtab)
+
+saveRDS(seqtab, "seqtab.rds")
+
+table(nchar(getSequences(seqtab)))
+
+seqtab.nochim <- removeBimeraDenovo(seqtab, method="consensus", multithread=TRUE, verbose=TRUE)
+
+saveRDS(seqtab.nochim, "seqtab.nochim.rds")
+
+dim(seqtab.nochim)
+
+sum(seqtab.nochim)/sum(seqtab)
+
+getN <- function(x) sum(getUniques(x))
+track <- cbind(out, sapply(dadaFs, getN), sapply(dadaRs, getN), sapply(mergers, getN), rowSums(seqtab.nochim))
+
+saveRDS(track, "track.rds")
+colnames(track) <- c("input", "filtered", "denoisedF", "denoisedR", "merged", "nonchim")
+rownames(track) <- sample.names
+head(track)
+
+taxa <- assignTaxonomy(seqtab.nochim, "/scratch/sawgrp/manolya/dada2_databases/GTDB_bac120_arc53_ssu_r220_fullTaxo.fa.gz", multithread=TRUE)
+taxa <- addSpecies(taxa, "/scratch/sawgrp/manolya/dada2_databases/GTDB_bac120_arc53_ssu_r220_species.fa.gz")
+saveRDS(taxa, "taxa.rds")
+
+################### Sbatch for DADA2 script ###################
+#File name: 'kealia_dada2_script.sh'
+#Pwd:/scratch/sawgrp/lausanne/kealia/All_kealia_amplicon_timepoints
+
+#!/bin/bash
+#SBATCH -o dada2.kealia.%j.output
+#SBATCH -e dada2._kealia.%j.err
+#SBATCH -N 1
+#SBATCH -p cpu
+#SBATCH --mem=90G
+#SBATCH -D /scratch/sawgrp/lausanne/kealia/All_kealia_amplicon_timepoints
+#SBATCH -J dada2
+#SBATCH -t 14-00:00:0
+
+module purge # unloads all previous loads
+
+module load libpng/16
+module load libjpeg/9d
+module load R/4.1.1_old
+
+Rscript Kealia_dada2_script.R
+
+
+module unload libpng/16
+module unload libjpeg/9d
+module unload R/4.1.1_old
+
+################### Alpha and Beta Diversity code ###################
+#Load packages
+library(dada2)
+library(phyloseq)
+library(Biostrings)
+library(ggplot2)
+library(ShortRead)
+library(RColorBrewer)
+library(randomcoloR) #I used this package because I always had too many colors needed 
+
+#Set working directory
+setwd("/Users/abigailclark/kealia_amplicons_2")
+path <- "/Users/abigailclark/kealia_amplicons_2"
+list.files()
+
+#Load all of the .rds object files
+taxa <- readRDS("taxa.rds")
+seqtab <- readRDS("seqtab.rds")
+seqtab.nochim <- readRDS("seqtab.nochim.rds")
+mergers <- readRDS("mergers.rds")
+track <- readRDS("track.rds")
+
+taxa.print <- taxa # Removing sequence rownames for display only
+rownames(taxa.print) <- NULL
+head(taxa.print)
+
+#Create sample metadata
+samples.out <- rownames(seqtab.nochim)
+
+#Assign conditions and time periods 
+samdf <- data.frame(
+  Subject = samples.out,
+  Time = factor(
+    c("Early", 
+      "Early", 
+      "Early", 
+      "Early", 
+      "Early", 
+      "Early",
+      "Early-Middle", 
+      "Early-Middle", 
+      "Middle-Late",
+      "Late", 
+      "Late", 
+      "Late"),
+    levels = c("Early", "Early-Middle", "Middle-Late", "Late")
+  ),
+  Condition = factor(
+    c("Pink", 
+      "Pink", 
+      "Pink", 
+      "Pink", 
+      "Pink", 
+      "Pink",
+      "Pink", 
+      "Pink", 
+      "Clear", 
+      "Clear", 
+      "Clear", 
+      "Clear"),
+    levels = c("Pink", "Clear")
+  ),
+  row.names = samples.out
+)
+
+#Check sample assignments before plotting.
+print(samdf)
+
+#Create phyloseq object
+ps <- phyloseq(otu_table(seqtab.nochim, taxa_are_rows = FALSE), sample_data(samdf), tax_table(taxa))
+
+#Add DNA Sequences
+dna <- DNAStringSet(taxa_names(ps))
+names(dna) <- taxa_names(ps)
+
+ps <- merge_phyloseq(ps, dna)
+
+taxa_names(ps) <- paste0("ASV", seq_len(ntaxa(ps)))
+
+#Alpha Diversity
+condition_colors <- c("Pink" = "deeppink", "Clear" = "blue")
+
+alpha <- plot_richness(ps, x = "Subject", color = "Condition", measures = c("Shannon", "Simpson")) + scale_color_manual(values = condition_colors)
+
+#Plot it 
+alpha
+
+#Save it
+ggsave(
+  "Alpha_Diversity_By_Bloom_Condition.png",
+  plot = alpha,
+  width = 8,
+  height = 6,
+  dpi = 300
+)
+
+#Transform counts to relative abundance
+ps.prop <- transform_sample_counts(ps, function(x) x / sum(x))
+
+# Run NMDS once so both figures use the same coordinates
+ord.nmds.bray <- ordinate(ps, method = "NMDS", distance = "bray")
+
+#Assign colors 
+condition_colors <- c("Pink" = "#F8766D", "Clear" = "#4DBDC3")
+
+#NMDS by bloom condition
+nmds.condition <- plot_ordination(
+  ps, ord.nmds.bray,
+  color = "Condition"
+) +
+  geom_point(size = 3) +
+  scale_color_manual(values = condition_colors, drop = FALSE) +
+  labs(
+    title = "Bray-Curtis NMDS by Bloom Condition",
+    x = "NMDS1",
+    y = "NMDS2",
+    color = "Condition"
+  ) +
+  theme_gray()
+
+#Plot it 
+nmds.condition
+
+#Save it
+ggsave(
+  "Bray_Curtis_By_Condition.png",
+  plot = nmds.condition,
+  width = 7, height = 6, dpi = 300
+)
+
+#Assign the time periods colors
+time_colors <- c(
+  "Early" = "#F8766D",
+  "Early-Middle" = "#7CAE00",
+  "Middle-Late" = "#4DBDC3",
+  "Late" = "#C77CFF"
+)
+
+#NMDS by sampling period
+nmds.time <- plot_ordination(
+  ps, ord.nmds.bray,
+  color = "Time"
+) +
+  geom_point(size = 3) +
+  scale_color_manual(values = time_colors, drop = FALSE) +
+  labs(
+    title = "Bray-Curtis NMDS by Sampling Period",
+    x = "NMDS1",
+    y = "NMDS2",
+    color = "Time"
+  ) +
+  theme_gray() 
+
+#Plot it
+nmds.time
+
+#Save it
+ggsave(
+  "Bray_Curtis_By_Sampling_Period.png",
+  plot = nmds.time,
+  width = 7, height = 6, dpi = 300
+)
+
+################### Top 20 Phyla figure code ###################
+#Load colors
+custom_colors <- distinctColorPalette(40)
+
+##Merge ASVs into phyla
+ps_phylum <- tax_glom(ps.prop, taxrank = "Phylum")
+
+##Keep only the 20 most abundant phyla
+top20_phyla <- names(sort(taxa_sums(ps_phylum), decreasing = TRUE))[1:20]
+
+ps_phylum_top20 <- prune_taxa(top20_phyla, ps_phylum)
+
+#Renormalize within each sample bc it won't add up to 1 for relative abundance because they are primarily unclassified
+ps_phylum_top20_norm <- transform_sample_counts(
+  ps_phylum_top20,
+  function(x) if (sum(x) > 0) x / sum(x) else x
+)
+
+phylum_plot <- plot_bar(
+  ps_phylum_top20_norm,
+  x = "Subject",
+  fill = "Phylum"
+) +
+  ggtitle("Overall Diversity (Top 20)") + scale_fill_manual(values = custom_colors) + theme_gray() + theme(axis.text.x = element_text(angle = 90, hjust = 1))
+
+#Plot it
+phylum_plot
+
+#Save it
+##Save the plot
+ggsave(
+  filename = "/Users/abigailclark/kealia_amplicons_2/Top20_Phylum_Barplot.png",
+  plot = phylum_plot,
+  width = 10,
+  height = 6,
+  dpi = 300
+)
+
+#Now subset to bacteria only
+ps_bac <- subset_taxa(ps.prop, Kingdom=="Bacteria")
+ps_bac <- prune_samples(sample_sums(ps_bac) > 0, ps_bac)
+
+##Collapse to Phylum Level
+ps_bac_phylum <- tax_glom(ps_bac, taxrank = "Phylum")
+
+##Get top 20 Phylum 
+top20_phyla <- names(sort(taxa_sums(ps_bac_phylum), decreasing = TRUE))[1:20]
+
+##Prune to only top 20 
+ps_bac_top20 <- prune_taxa(top20_phyla, ps_bac_phylum)
+
+
+#Renormalize within each sample bc it won't add up to 1 for relative abundance because they are primarily unclassified
+ps_bac_top20_norm <- transform_sample_counts(ps_bac_top20, function(x) if (sum(x) > 0) x / sum(x) else x
+)
+
+##Plot it and save it to recall the object 
+phylum_plot <- plot_bar(ps_bac_top20_norm, fill = "Phylum", title = "Overall Bacterial Diversity (Top 20 Phyla)") + scale_fill_manual(values = custom_colors) + theme_gray() + theme(axis.text.x = element_text(angle = 90, hjust = 1))
+
+#Plot it
+phylum_plot
+
+#Actual save
+ggsave("Overall_Bacterial_Diversity_Top20.png",
+       plot = phylum_plot,
+       width = 14,
+       height = 8,
+       dpi = 300)
+
+
+################### Archaeal Relative Abundance figure code ###################
+#Subset the original phyloseq object to Archaea
+ps_archaea <- subset_taxa(ps, Kingdom == "Archaea")
+
+#Remove taxa with zero abundance
+ps_archaea <- prune_taxa(
+  taxa_sums(ps_archaea) > 0,
+
+#Agglomerate archaeal ASVs at family level
+ps_archaea_family <- tax_glom(
+  ps_archaea_rel,
+  taxrank = "Family",
+  NArm = FALSE
+)
+
+#Identify the top 20 archaeal families
+top20_archaea <- names(
+  sort(taxa_sums(ps_archaea_family), decreasing = TRUE)[1:20]
+)
+
+ps_archaea_top20 <- prune_taxa(
+  top20_archaea,
+  ps_archaea_family
+)
+
+#Create custom colors
+custom_colors <- randomcoloR::distinctColorPalette(20)
+
+#Renormalize within each sample bc it won't add up to 1 for relative abundance because they are primarily unclassified
+ps_archaea_top20_norm <- transform_sample_counts(
+  ps_archaea_top20,
+  function(x) if (sum(x) > 0) x / sum(x) else x
+)
+
+#Generate plot
+archaea_plot <- plot_bar(
+  ps_archaea_top20_norm,
+  x = "Sample",
+  fill = "Family",
+  title = "Archaeal Family-Level Diversity (Top 20)"
+) +
+  scale_fill_manual(values = custom_colors) +
+  theme_gray() +
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1)
+  )
+
+archaea_plot
+
+
+ggsave(
+  filename = "Archaea_Top20.png",
+  plot = archaea_plot,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+
+
+#Phylum 
+# Agglomerate archaeal ASVs at phylum level
+ps_archaea_phylum<- tax_glom(
+  ps_archaea_rel,
+  taxrank = "Phylum",
+  NArm = FALSE
+)
+
+# Identify the top 20 archaeal families
+top20_archaea_phylum <- names(
+  sort(taxa_sums(ps_archaea_phylum), decreasing = TRUE)[1:20]
+)
+
+ps_phylum_archaea_top20 <- prune_taxa(
+  top20_archaea_phylum,
+  ps_archaea_phylum
+)
+
+# Create custom colors
+custom_colors <- randomcoloR::distinctColorPalette(20)
+
+#Renormalize within each sample bc it won't add up to 1 for relative abundance because they are primarily unclassified
+ps_phylum_archaea_top20_norm <- transform_sample_counts(
+  ps_phylum_archaea_top20,
+  function(x) if (sum(x) > 0) x / sum(x) else x
+)
+
+# Generate plot
+archaea_phylum_plot <- plot_bar(
+  ps_phylum_archaea_top20_norm,
+  x = "Sample",
+  fill = "Phylum",
+  title = "Archaeal Phylum-Level Diversity (Top 20)"
+) +
+  scale_fill_manual(values = custom_colors) +
+  theme_gray() +
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1)
+  )
+
+archaea_phylum_plot
+
+ggsave(
+  filename = "Archaea_phylum_Top20.png",
+  plot = archaea_phylum_plot,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+
+################### Family-level Pseudomonadota Relative Abundance figure code ###################
+  
+#Now going to subset for Psuedomonadota
+##Subset for Psuedomonadota
+ps_proteo <- subset_taxa(ps.prop, Phylum == "Pseudomonadota")
+ps_proteo_fam <- tax_glom(ps_proteo, taxrank = "Family")
+top10_fam <- names(sort(taxa_sums(ps_proteo_fam), decreasing = TRUE))[1:10]
+ps_proteo_top10 <- prune_taxa(top10_fam, ps_proteo_fam)
+
+#Renormalize within each sample bc it won't add up to 1 for relative abundance because they are primarily unclassified
+ps_proteo_top10_norm <- transform_sample_counts(ps_proteo_top10,function(x) if (sum(x) > 0) x / sum(x) else x
+)
+
+proteo_plot <- plot_bar(ps_proteo_top10_norm, x = "Sample", fill = "Family", title = "Pseudomonadota Family-Level Diversity (Top 10)") + scale_fill_manual(values = custom_colors) + theme_gray() + theme(axis.text.x = element_text(angle = 90, hjust = 1))
+proteo_plot
+
+ggsave("Pseudomonadota_Family_Top10.png",
+       plot = proteo_plot,
+       width = 10,
+       height = 7,
+       dpi = 300
+)
+
+################### Chromatiaceae Genus-level Relative Abundance figure code ###################
+##I want to show the unclassified amongst the others 
+## Make a copy so you don't modify the original phyloseq object
+ps_genus <- ps.prop
+
+##Replace missing genus assignments with "Unclassified"
+tax_table(ps_genus)[is.na(tax_table(ps_genus)[, "Genus"]), "Genus"] <- "Unclassified"
+
+##Subset to Chromatiaceae
+ps_chroma <- subset_taxa(ps_genus, Family == "Chromatiaceae")
+
+##Merge ASVs by genus
+ps_chroma_gen <- tax_glom(ps_chroma, taxrank = "Genus")
+
+##Keep all genera (OR top 10 if there are more than 10)
+top10_gen <- names(sort(taxa_sums(ps_chroma_gen), decreasing = TRUE))[1:10]
+ps_chroma_top10 <- prune_taxa(top10_gen, ps_chroma_gen)
+
+#Renormalize within each sample bc it won't add up to 1 for relative abundance because they are primarily unclassified
+ps_chroma_top10_norm <- transform_sample_counts(
+  ps_chroma_top10,
+  function(x) if (sum(x) > 0) x / sum(x) else x
+)
+
+##Plot
+chroma_plot <- plot_bar(ps_chroma_top10_norm, x = "Sample", fill = "Genus", title = "Chromatiaceae Genus-Level Diversity (Top 10)") + scale_fill_manual(values = custom_colors) + theme_gray() + theme(axis.text.x = element_text(angle = 90, hjust = 1))
+
+chroma_plot 
+
+ggsave(
+  filename = "Chromatiaceae_Genus_Top10.png",
+  plot = chroma_plot,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+
+
+################### Chromatiaceae Species-level Relative Abundance figure code ###################
+##See species level diversity 
+ps_chroma <- subset_taxa(ps.prop, Family == "Chromatiaceae")
+ps_chroma_species <- tax_glom(ps_chrom, taxrank = "Species")
+top10_species <- names(sort(taxa_sums(ps_chrom_species), decreasing = TRUE))[1:10]
+ps_chroma_top10_species <- prune_taxa(top10_species, ps_chroma_species)
+
+#Renormalize within each sample bc it won't add up to 1 for relative abundance because they are primarily unclassified
+ps_chroma_top10_species_norm <- transform_sample_counts(
+  ps_chroma_top10_species,
+  function(x) if (sum(x) > 0) x / sum(x) else x
+)
+
+chroma_species_plot <- plot_bar(ps_chroma_top10_species_norm, x = "Sample", fill = "Species", title = "Chromatiaceae Species-Level Diversity (Top 10)") + scale_fill_manual(values = custom_colors) + theme_gray() + theme(axis.text.x = element_text(angle = 90, hjust = 1))
+
+chroma_species_plot
+
+ggsave(
+  filename = "Chromatiaceae_Species_Top10.png",
+  plot = chroma_species_plot,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+
+##Invalid because there are no species detected in the taxa (0 in hte OTU table)
+##None of our Chromatiaceae ASVs have species-level assignments. Which is very common with 16S data.
+
+##Put an NA bar on the barchart 
+# Make a copy so you don't modify your original phyloseq object
+ps_species <- ps.prop
+
+##Replace missing species names with "Unclassified"
+tax_table(ps_species)[is.na(tax_table(ps_species)[,"Species"]),"Species"] <- "Unclassified"
+
+##Now subset to Chromatiaceae
+ps_chroma <- subset_taxa(ps_species, Family == "Chromatiaceae")
+
+##Agglomerate by species
+ps_chroma_species <- tax_glom(ps_chroma, taxrank = "Species")
+top10_species <- names(sort(taxa_sums(ps_chroma_species), decreasing = TRUE))[1:10]
+ps_chroma_top10_species <- prune_taxa(top10_species, ps_chroma_species)
+
+#Renormalize within each sample bc it won't add up to 1 for relative abundance because they are primarily unclassified
+ps_chroma_top10_species_norm <- transform_sample_counts(ps_chroma_top10_species, function(x) if (sum(x) > 0) x / sum(x) else x
+)
+
+chroma_species_plot <- plot_bar(ps_chroma_top10_species_norm, x = "Sample", fill = "Species", title = "Chromatiaceae Species-Level Diversity (Top 10)") + scale_fill_manual(values = custom_colors) + theme_gray() + theme(axis.text.x = element_text(angle = 90, hjust = 1))
+
+chroma_species_plot
+
+ggsave(
+  filename = "Chromatiaceae_Species_Top10.png",
+  plot = chroma_species_plot,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+
+################### Chromatiaceae ASV count table ###################
+##Additional. We wanted to look at the ASV counts for the genera present because it is recognizing there are genera other than Thiohaloscapsa but they aren't visible on the bar chart. 
+#Combine ASVs assigned to the same genus
+ps_genus <- tax_glom(ps, taxrank = "Genus", NArm = FALSE)
+
+#Get taxonomy and total counts for each genus-level group
+genus_taxonomy <- as.data.frame(tax_table(ps_genus))
+
+genus_counts <- data.frame(
+  Genus = genus_taxonomy$Genus,
+  Total_Counts = as.numeric(taxa_sums(ps_genus)),
+  row.names = NULL
+)
+
+#Sort from most abundant to least abundant
+genus_counts <- genus_counts(
+  order(genus_counts$Total_Counts, decreasing = TRUE),
+)
+
+#View the table
+View(genus_counts)
+
+#Save it as a CSV file
+write.csv(genus_counts, "genus_counts_with_taxonomy.csv",
+          row.names = FALSE)
+
+################### Chromatiaceae ASV count per sample ###################
+#Looking at Chromatiaceae ASVs per sample
+#Subset to Chromatiaceae without collapsing ASVs
+ps_chroma_raw <- subset_taxa(ps, Family == "Chromatiaceae")
+ps_chroma_rel <- subset_taxa(ps.prop, Family == "Chromatiaceae")
+
+#Convert both objects to data frames
+chroma_counts <- psmelt(ps_chroma_raw)
+chroma_relative <- psmelt(ps_chroma_rel)
+
+#Rename abundance columns
+colnames(chroma_counts)[colnames(chroma_counts) == "Abundance"] <- "Raw_Counts"
+
+colnames(chroma_relative)[colnames(chroma_relative) == "Abundance"] <- "Relative_Abundance"
+
+#Combine raw counts and relative abundances
+chroma_ASV_table <- merge(
+  chroma_counts,
+  chroma_relative[, c("OTU", "Sample", "Relative_Abundance")],
+  by = c("OTU", "Sample")
+)
+
+desired_columns <- c(
+  "OTU", "Sample", "Condition", "Time",
+  "Kingdom", "Phylum", "Class", "Order",
+  "Family", "Genus",
+  "Raw_Counts", "Relative_Abundance"
+)
+
+missing_columns <- setdiff(desired_columns, names(chroma_ASV_table))
+print(missing_columns)
+
+chroma_ASV_table <- chroma_ASV_table[
+  , intersect(desired_columns, names(chroma_ASV_table)),
+  drop = FALSE
+]
+
+View(chroma_ASV_table)
+
+write.csv(
+  chroma_ASV_table,
+  "Chromatiaceae_ASV_Taxonomy_and_Abundance.csv",
+  row.names = FALSE
+)
+
+library(dplyr)
+
+chroma_ASV_presence <- chroma_ASV_table %>%
+  group_by(OTU, Genus) %>%
+  summarise(
+    Pink_Samples = sum(Condition == "Pink" & Raw_Counts > 0),
+    Clear_Samples = sum(Condition == "Clear" & Raw_Counts > 0),
+    Total_Pink_Reads = sum(Raw_Counts[Condition == "Pink"]),
+    Total_Clear_Reads = sum(Raw_Counts[Condition == "Clear"]),
+    .groups = "drop"
+  )
+
+View(chroma_ASV_presence)
+
+write.csv(
+  chroma_ASV_presence,
+  "Chromatiaceae_ASV_Pink_vs_Clear.csv",
+  row.names = FALSE
+)
+
+
+  
+#Abundance figures
+#Alpha diversity
+#Beta diversity
+
+```
+
+
+```{r MAG phylogeny}
+#Phylogenetic tree of MAGs with >70% completeness and <5% contamination
+
+################### Annotation of MAGs with prokka ###################
+#Sbatch script file name 'Kealia_MAGs_prokka.sh'
+#Pwd: /scratch/sawgrp/lausanne/kealia/MAG_Tree
+#prokka 1.15.6
+
+#!/bin/bash
+#SBATCH -o %prokka.out
+#SBATCH -e %prokka.err
+#SBATCH -N 1
+#SBATCH -t 14-00:00:00 
+#SBATCH -p cpu
+#SBATCH -D /scratch/sawgrp/lausanne/kealia/MAG_Tree
+
+for i in *.fa; do
+prokka --force --outdir prokka_all --prefix ${i} --cpus 38 ${i}
+done
+
+################### Phylophlan ###################
+#Sbatch script file name 'kealia_phylophlan.sh'
+#Pwd:/scratch/sawgrp/lausanne/kealia/MAG_Tree
+#PhyloPhlAn version 3.1.68 (6 March 2024)
+
+#!/bin/bash
+#SBATCH -o phylophlan.%j.out
+#SBATCH -e phylophlan.%j.err
+#SBATCH -p cpu
+#SBATCH -N 1
+#SBATCH -D /scratch/sawgrp/lausanne
+#SBATCH -t 14-00:00:0
+
+phylophlan -i /scratch/sawgrp/lausanne/kealia/MAG_Tree/prokka_all/kealia_faas  --database phylophlan --min_num_markers 30 --diversity high -f /scratch/sawgrp/lausanne/phylophlan_config_files/supermatrix_aa.cfg -o phylophlan_Kealia_output
+
+################### IQtree model testing ###################
+#Pwd: /Users/lausanneoliver/Kealia_figures/phylophlan_Kealia_output
+#IQ-TREE version 3.1.2 for MacOS ARM 64-bit built May 7 2026
+/Users/lausanneoliver/Downloads/iqtree-3.1.2-macOS/bin/iqtree3 -s kealia_faas_concatenated.aln  -m TEST  
+
+################### IQtree phylogenetic reconstruction with best fit model, bootstrapping, and alrt ###################
+/Users/lausanneoliver/Downloads/iqtree-3.1.2-macOS/bin/iqtree3 -s kealia_faas_concatenated.aln  -m LG+F+G4 -bb 1000 -alrt 1000 -redo
+```
+
+```{r Chromatiaceae Phylogeny}
+################### Retrieving reference genomes and outgroup ###################
+
+export NCBI_API_KEY='fc82f3c590dafa3c1b7ef6d4e92870f45508'
+  
+parallel -j 10 -a accession.list '
+for acc in {}; do
+    esearch -db assembly -query "$acc" </dev/null \
+        | esummary \
+        | xtract -pattern DocumentSummary -element FtpPath_GenBank \
+        | while read -r url; do
+            fname=$(echo "$url" | grep -o "GC[AF]_.*" | sed "s/$/_genomic.fna.gz/")
+            wget "$url/$fname"
+        done
+done
+'
+################### Annotating bins with prokka ###################
+
+#!/bin/bash
+#SBATCH -o %prokka.out
+#SBATCH -e %prokka.err
+#SBATCH -N 1
+#SBATCH -t 14:00:00
+#SBATCH -p cpu
+#SBATCH -D /CCAS/home/azclark/kealia_amplicons/MAGs/target_bins/fixed_chroma_bins
+
+for i in *.fa; do
+    base=${i%.fa}
+
+    prokka \
+        --force \
+        --outdir "prokka_${base}" \
+        --prefix "$base" \
+        --cpus 8 \
+        "$i"
+done
+
+################### Annotating reference genomes with prokka ###################
+#!/bin/bash
+#SBATCH -e prokka.%j.err
+#SBATCH -o prokka.%j.out
+#SBATCH -D /CCAS/home/azclark/kealia_amplicons/MAGs/target_bins/fixed_chroma_bins
+#SBATCH -J prokka
+#SBATCH -t 14:00:00
+#SBATCH -p cpu
+#SBATCH --cpus-per-task=8
+
+source /CCAS/home/azclark/miniconda3/etc/profile.d/conda.sh
+conda activate prokka_env
+
+mkdir -p prokka_out
+
+for genome in *.fna; do
+    prefix=${genome%.fna}
+
+    prokka \
+        --outdir prokka_out/$prefix \
+        --prefix $prefix \
+        --cpus 8 \
+        "$genome"
+done
+
+################### Phylophlan ###################
+#!/bin/bash
+#SBATCH -o phylophlan.%j.out
+#SBATCH -e phylophlan.%j.err
+#SBATCH -p cpu
+#SBATCH -N 1
+#SBATCH -D /CCAS/home/azclark/kealia_amplicons/MAGs/target_bins/fixed_chroma_bins/prokka_chroma_all
+#SBATCH -t 14-00:00:0
+
+source /CCAS/home/azclark/miniconda3/etc/profile.d/conda.sh
+conda activate phylophlan_env
+
+phylophlan -i /CCAS/home/azclark/kealia_amplicons/MAGs/target_bins/fixed_chroma_bins/prokka_chroma_all --database phylophlan --min_num_markers 30 --diversity medium -f /CCAS/home/azclark/phylophlan_config_files/supermatrix_aa.cfg -o phylophlan_fixed_chroma_output
+
+
+################### IQtree model testing ###################
+
+#!/bin/bash
+#SBATCH -e iqtree_model.%j.err
+#SBATCH -o iqtree_model.%j.out
+#SBATCH -N 1
+#SBATCH --cpus-per-task=40
+#SBATCH --mem=64G
+#SBATCH -p cpu
+#SBATCH -D /CCAS/home/azclark/kealia_amplicons/MAGs/target_bins/fixed_chroma_bins/prokka_chroma_all/phylophlan_fixed_chroma_output
+#SBATCH -J iqtree_model
+#SBATCH -t 7-00:00:00
+
+module load iq-tree/3.0.1
+
+iqtree3 -s prokka_chroma_all_concatenated.aln -m TEST -T 40
+
+################### IQtree phylogenetic reconstruction with best fit model, bootstrapping, and alrt ###################
+
+#!/bin/bash
+#SBATCH -e iqtree_final.%j.err
+#SBATCH -o iqtree_final.%j.out
+#SBATCH -N 1
+#SBATCH --cpus-per-task=40
+#SBATCH --mem=64G
+#SBATCH -p cpu
+#SBATCH -D /CCAS/home/azclark/kealia_amplicons/MAGs/target_bins/fixed_chroma_bins/prokka_chroma_all/phylophlan_fixed_chroma_output
+#SBATCH -J iqtree_final
+#SBATCH -t 7-00:00:00
+
+module load iq-tree/3.0.1
+
+iqtree3 \
+    -s prokka_chroma_all_concatenated.aln \
+    -m Q.INSECT+F+G4 \
+    -alrt 1000 \
+    -bb 1000 \
+    -T 40 \
+    -redo
+```
+
+```{r Metabolic pathway reconstruction with METABOLIC and heatmap script}
+################### METABOLIC ###################
+#!/bin/bash
+#SBATCH -o metabolic.%j.out
+#SBATCH -e metabolic.%j.err
+#SBATCH -p cpu
+#SBATCH -N 1
+#SBATCH --cpus-per-task=40
+#SBATCH -D /CCAS/home/azclark/kealia_amplicons/METABOLIC/metabolic
+#SBATCH -J metabolic
+#SBATCH -t 14-00:00:00
+
+source /CCAS/home/azclark/miniconda3/etc/profile.d/conda.sh
+conda activate metabolic_env
+
+perl METABOLIC-G.pl -in-gn /CCAS/home/azclark/kealia_amplicons/METABOLIC/metabolic/water_genomes \
+    -o water_genomes_out
+
+done
+
+###Used output from 'KEGGModuleStepHit' tab. Presence and absence was converted to 1 and 0, pathway completeness was represented in decimals - data manipulation done in excel. Final result was a .csv file containing pathway completeness for MAGs. Same process was performed for the 'abbreviated' Kealia heatmap
+
+################### Code for generating metabolic pathway heatmap ###################
+
+setwd("/Users/lausanneoliver/Kealia_figures")
+library(gplots)
+library(RColorBrewer)
+library(svglite)
+data = read.csv("Kealia_heatmap.csv", header = TRUE)
+rnames <- data[,1] 
+mat_data <- data.matrix(data[,2:ncol(data)])
+rownames(mat_data) <- rnames 
+
+pdf(
+ "/Users/lausanneoliver/Kealia_figures/kealia_heatmap_gplots.pdf",
+ width = 5,
+ height = 13,
+ pointsize = 2)
+
+svglite(
+  "/Users/lausanneoliver/Kealia_figures/kealia_heatmap_gplots.svg",
+  width = 5,
+  height = 13,
+  pointsize = 4
+)
+
+my_palette <- colorRampPalette(c("#ffffff", "#f4a15c", "#e93e3a"))(n = 299)
+ 
+col_breaks = c(seq(0,0.33,length=100), # for red
+seq(0.34,0.8,length=100),  # for yellow
+seq(0.81,1,length=100)) # for green
+
+heatmap.2(
+   mat_data,
+   main = "Heatmap",
+   density.info = "none",
+   trace = "none",
+   margins = c(15, 30),
+   col = my_palette,
+   breaks = col_breaks,
+   dendrogram = "none",
+   Rowv = FALSE,
+   Colv = FALSE,
+   key = TRUE,
+   keysize = 1,
+   key.par = list(cex = 0.6),
+   cexRow = 0.5,
+   cexCol = 0.4,
+   srtCol = 45
+)
+
+################### Code for generating abbreviated metabolic pathway heatmap ###################
+
+setwd("/Users/lausanneoliver/Kealia_figures")
+library(gplots)
+library(RColorBrewer)
+library(svglite)
+data = read.csv("Kealia_hm_concise.csv", header = TRUE)
+rnames <- data[,1] 
+mat_data <- data.matrix(data[,2:ncol(data)])
+rownames(mat_data) <- rnames 
+
+pdf(
+ "/Users/lausanneoliver/Kealia_figures/abbreviated_kealia_heatmap.pdf",
+ width = 5,
+ height = 13,
+ pointsize = 2)
+
+svglite(
+  "/Users/lausanneoliver/Kealia_figures/abbreviated_kealia_heatmap.svg",
+  width = 5,
+  height = 13,
+  pointsize = 4
+)
+
+my_palette <- colorRampPalette(c("#ffffff", "#f4a15c", "#e93e3a"))(n = 299)
+ 
+col_breaks = c(seq(0,0.33,length=100), # for red
+seq(0.34,0.8,length=100),  # for yellow
+seq(0.81,1,length=100)) # for green
+
+heatmap.2(
+   mat_data,
+   main = "Heatmap",
+   density.info = "none",
+   trace = "none",
+   margins = c(15, 30),
+   col = my_palette,
+   breaks = col_breaks,
+   dendrogram = "none",
+   Rowv = FALSE,
+   Colv = FALSE,
+   key = TRUE,
+   keysize = 1,
+   key.par = list(cex = 0.6),
+   cexRow = 0.5,
+   cexCol = 0.4,
+   srtCol = 45
+)
+```
+
